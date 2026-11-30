@@ -158,13 +158,42 @@ function requireKeys(s) {
 }
 
 /* ---------- recording: mono PCM, resampled to 16 kHz WAV ---------- */
-async function startRecording() {
+// Voice activity detection: stop after this much silence once speech has started.
+const SILENCE_MS = 1200;
+const NO_SPEECH_MS = 7000;
+const MAX_RECORDING_MS = 20000;
+const CALIBRATION_MS = 400;
+
+async function startRecording(onAutoStop) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const source = ctx.createMediaStreamSource(stream);
-  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const node = ctx.createScriptProcessor(2048, 1, 1);
   const chunks = [];
-  node.onaudioprocess = e => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  const startedAt = performance.now();
+  let noiseFloor = 0, calibrationFrames = 0;
+  let speechStarted = false, lastVoiceAt = startedAt, autoStopped = false;
+  node.onaudioprocess = e => {
+    const data = e.inputBuffer.getChannelData(0);
+    chunks.push(new Float32Array(data));
+    if (autoStopped) return;
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+    const rms = Math.sqrt(sum / data.length);
+    const now = performance.now();
+    const elapsed = now - startedAt;
+    if (elapsed < CALIBRATION_MS) {
+      noiseFloor = (noiseFloor * calibrationFrames + rms) / ++calibrationFrames;
+      return;
+    }
+    const threshold = Math.max(noiseFloor * 3, 0.015);
+    if (rms > threshold) { speechStarted = true; lastVoiceAt = now; }
+    let reason = null;
+    if (speechStarted && now - lastVoiceAt > SILENCE_MS) reason = 'silence';
+    else if (!speechStarted && elapsed > NO_SPEECH_MS) reason = 'no-speech';
+    else if (elapsed > MAX_RECORDING_MS) reason = 'max-length';
+    if (reason) { autoStopped = true; onAutoStop(reason); }
+  };
   source.connect(node);
   node.connect(ctx.destination);
   return {
@@ -327,34 +356,49 @@ async function handleQuestion(question, sttMs) {
   setStatus('Gotowe. Naciśnij, żeby zapytać ponownie.');
 }
 
+function resetTalkButton() {
+  $('talk').className = 'talk';
+  $('talk').innerHTML = 'Naciśnij<br>i mów';
+}
+
 async function onTalk() {
   unlockAudio();
+  if (recorder) { finishRecording('manual'); return; }
+  try {
+    requireKeys(settings());
+    recorder = await startRecording(reason => finishRecording(reason));
+    $('talk').className = 'talk rec';
+    $('talk').innerHTML = 'Słucham…<br><small>sam skończę</small>';
+    setStatus('Mów. Zakończę nagrywanie, gdy zamilkniesz.');
+  } catch (e) {
+    recorder = null;
+    resetTalkButton();
+    addMessage('err', e.message || String(e));
+    setStatus('Coś poszło nie tak – szczegóły poniżej.');
+  }
+}
+
+async function finishRecording(reason) {
+  const active = recorder;
+  if (!active) return;
+  recorder = null;
   try {
     const s = settings();
-    requireKeys(s);
-    if (!recorder) {
-      recorder = await startRecording();
-      $('talk').className = 'talk rec';
-      $('talk').innerHTML = 'Naciśnij,<br>gdy skończysz';
-      setStatus('Słucham…');
-      return;
-    }
-    const active = recorder; recorder = null;
     $('talk').className = 'talk busy';
     $('talk').innerHTML = 'Naciśnij<br>i mów';
-    setStatus('Rozpoznaję mowę…');
     const wav = await active.stop();
+    if (reason === 'no-speech') throw new Error('Nie usłyszałem, żebyś coś mówił. Spróbuj jeszcze raz, trochę głośniej.');
+    setStatus('Rozpoznaję mowę…');
     const t0 = performance.now();
     const question = await speechToText(wav, s);
     const sttMs = performance.now() - t0;
     addMessage('you', question);
     await handleQuestion(question, sttMs);
   } catch (e) {
-    recorder = null;
     addMessage('err', e.message || String(e));
     setStatus('Coś poszło nie tak – szczegóły poniżej.');
   } finally {
-    if (!recorder) { $('talk').className = 'talk'; $('talk').innerHTML = 'Naciśnij<br>i mów'; }
+    if (!recorder) resetTalkButton();
   }
 }
 
