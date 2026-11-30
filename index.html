@@ -43,7 +43,7 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
 <body>
 <main>
   <h1>Komputer</h1>
-  <p class="sub">Test toru: rozpoznawanie mowy → Claude z wyszukiwaniem → głos · wersja 7</p>
+  <p class="sub">Test toru: rozpoznawanie mowy → Claude z wyszukiwaniem → głos · wersja 8</p>
 
   <button id="talk" class="talk" type="button">Naciśnij<br>i mów</button>
   <div id="status" class="status">Uzupełnij klucze w ustawieniach poniżej.</div>
@@ -437,15 +437,32 @@ async function loadElevenVoices() {
   if (!s.elevenKey) throw new Error('Najpierw wpisz klucz ElevenLabs.');
   const res = await fetch('https://api.elevenlabs.io/v1/voices', { headers: { 'xi-api-key': s.elevenKey } });
   if (!res.ok) throw new Error(`Lista głosów ElevenLabs: ${res.status} ${await res.text()}`);
-  const voices = (await res.json()).voices || [];
-  const current = $('elevenVoice').value;
-  $('elevenVoice').innerHTML = '';
-  for (const v of voices) {
+  const voices = ((await res.json()).voices || []).map(v => {
     const lang = (v.labels && (v.labels.language || v.labels.accent)) || '';
-    $('elevenVoice').add(new Option(lang ? `${v.name} (${lang})` : v.name, v.voice_id));
-  }
-  if (voices.some(v => v.voice_id === current)) $('elevenVoice').value = current;
+    return { id: v.voice_id, name: lang ? `${v.name} (${lang})` : v.name };
+  });
+  fillElevenVoices(voices);
+  try { localStorage.setItem(elevenVoicesKey, JSON.stringify(voices)); } catch (e) { /* storage unavailable */ }
   setStatus(`Znaleziono ${voices.length} głosów ElevenLabs.`);
+}
+
+const elevenVoicesKey = 'komputer-test-eleven-voices';
+
+function fillElevenVoices(voices) {
+  const select = $('elevenVoice');
+  const current = select.value;
+  select.innerHTML = '';
+  for (const v of voices) select.add(new Option(v.name, v.id));
+  // Keep the chosen voice even if it is missing from the list.
+  if (current && !voices.some(v => v.id === current)) select.add(new Option(current, current));
+  if (current) select.value = current;
+}
+
+function restoreElevenVoices() {
+  try {
+    const voices = JSON.parse(localStorage.getItem(elevenVoicesKey) || 'null');
+    if (voices && voices.length) fillElevenVoices(voices);
+  } catch (e) { /* storage unavailable */ }
 }
 
 async function azureSpeak(text, s) {
@@ -662,7 +679,11 @@ $('save').addEventListener('click', saveSettings);
 $('clear').addEventListener('click', () => { for (const k in histories) delete histories[k]; $('log').innerHTML = ''; setStatus('Wyczyszczono rozmowę.'); });
 
 loadSettings();
-if (settings().azureKey && settings().claudeKey) setStatus('Gotowy. Naciśnij przycisk i mów.');
+restoreElevenVoices();
+// Refresh voice names quietly in the background; the saved choice stays selected.
+if (settings().elevenKey) loadElevenVoices().then(() => setStatus('Gotowy. Naciśnij przycisk i mów.')).catch(() => {});
+if (settings().claudeKey) setStatus('Gotowy. Naciśnij przycisk i mów.');
+$('elevenVoice').addEventListener('change', () => { if ($('remember').checked) saveSettings(); });
 }
 </script>
 </body>
