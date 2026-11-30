@@ -43,7 +43,7 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
 <body>
 <main>
   <h1>Komputer</h1>
-  <p class="sub">Test toru: Azure STT → Claude z wyszukiwaniem → Azure TTS</p>
+  <p class="sub">Test toru: Azure STT → Claude z wyszukiwaniem → Azure TTS · wersja 5</p>
 
   <button id="talk" class="talk" type="button">Naciśnij<br>i mów</button>
   <div id="status" class="status">Uzupełnij klucze w ustawieniach poniżej.</div>
@@ -69,8 +69,13 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
     <div class="row"><button id="testVoice" class="small ghost" type="button">Odsłuchaj głos</button></div>
     <label for="claudeKey">Klucz Claude API</label>
     <input id="claudeKey" type="password" autocomplete="off">
-    <label for="model">Model</label>
-    <input id="model" value="claude-haiku-5-5" autocomplete="off">
+    <label for="modelChoice">Model</label>
+    <select id="modelChoice">
+      <option value="compare" selected>Porównaj: Haiku, Sonnet i Opus</option>
+      <option value="claude-haiku-5-5">Claude Haiku 5.5</option>
+      <option value="claude-sonnet-5-5">Claude Sonnet 5.5</option>
+      <option value="claude-opus-5-5">Claude Opus 5.5</option>
+    </select>
     <label for="place">Lokalizacja (dla wyszukiwania)</label>
     <input id="place" value="Warszawa, Wola" autocomplete="off">
     <label class="check"><input id="useSearch" type="checkbox" checked> Wyszukiwanie w internecie</label>
@@ -83,9 +88,16 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
 <script>
 {
 const $ = id => document.getElementById(id);
-const fields = ['azureKey', 'azureRegion', 'voice', 'claudeKey', 'model', 'place'];
+const fields = ['azureKey', 'azureRegion', 'voice', 'claudeKey', 'modelChoice', 'place'];
 const storageKey = 'komputer-test-settings';
-const history = [];
+const MODELS = [
+  { id: 'claude-haiku-5-5', label: 'Haiku' },
+  { id: 'claude-sonnet-5-5', label: 'Sonnet' },
+  { id: 'claude-opus-5-5', label: 'Opus' }
+];
+const histories = {};
+const historyFor = model => (histories[model] ||= []);
+const labelFor = model => (MODELS.find(m => m.id === model) || { label: model }).label;
 const player = new Audio();
 let audioUnlocked = false;
 let recorder = null;
@@ -140,6 +152,7 @@ function addMessage(kind, text, meta) {
     div.appendChild(small);
   }
   $('log').prepend(div);
+  return div;
 }
 
 function unlockAudio() {
@@ -257,10 +270,11 @@ async function speechToText(wav, s) {
 }
 
 /* ---------- Claude ---------- */
-async function askClaude(question, s) {
+async function askClaude(question, s, model) {
+  const history = historyFor(model);
   history.push({ role: 'user', content: question });
   const body = {
-    model: s.model,
+    model,
     max_tokens: 2048,
     system: SYSTEM_PROMPT(s.place),
     messages: history
@@ -271,18 +285,31 @@ async function askClaude(question, s) {
       user_location: { type: 'approximate', city: 'Warsaw', country: 'PL', timezone: 'Europe/Warsaw' }
     }];
   }
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'x-api-key': s.claudeKey,
-      'anthropic-version': '2023-06-01',
-      'content-type': 'application/json',
-      'anthropic-dangerous-direct-browser-access': 'true'
-    },
-    body: JSON.stringify(body)
-  });
-  if (!res.ok) { history.pop(); throw new Error(`Claude: ${res.status} ${await res.text()}`); }
-  const data = await res.json();
+  const callApi = async requestBody => {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'x-api-key': s.claudeKey,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      },
+      body: JSON.stringify(requestBody)
+    });
+    if (!res.ok) { history.pop(); throw new Error(`Claude ${labelFor(model)}: ${res.status} ${await res.text()}`); }
+    return res.json();
+  };
+  let data = await callApi(body);
+  // With server tools the API may pause a long turn; send it back to let Claude finish.
+  const content = [...data.content];
+  const usage = { ...data.usage };
+  for (let i = 0; i < 3 && data.stop_reason === 'pause_turn'; i++) {
+    data = await callApi({ ...body, messages: [...history, { role: 'assistant', content }] });
+    content.push(...data.content);
+    usage.input_tokens += data.usage.input_tokens;
+    usage.output_tokens += data.usage.output_tokens;
+  }
+  data = { ...data, content, usage };
   // Only the text after the last search result is the answer; earlier text is preamble.
   let lastToolIndex = -1;
   data.content.forEach((b, i) => { if (b.type === 'web_search_tool_result') lastToolIndex = i; });
@@ -335,25 +362,98 @@ async function loadVoices() {
 }
 
 /* ---------- flow ---------- */
+// USD per million tokens (input, output) and per search, for a rough cost per answer.
+const PRICES = {
+  'claude-haiku-5-5': [0.10, 0.50],
+  'claude-sonnet-5-5': [2, 10],
+  'claude-opus-5-5': [4, 20]
+};
+const SEARCH_PRICE = 0.01;
+
+function describe(result, claudeMs) {
+  const parts = [`${(claudeMs / 1000).toFixed(1)} s`];
+  if (result.searches) parts.push(`wyszukiwania: ${result.searches}`);
+  if (result.usage) {
+    parts.push(`tokeny: ${result.usage.input_tokens}+${result.usage.output_tokens}`);
+    const price = PRICES[result.model];
+    if (price) {
+      const cost = result.usage.input_tokens / 1e6 * price[0] + result.usage.output_tokens / 1e6 * price[1] + result.searches * SEARCH_PRICE;
+      parts.push(`ok. ${(cost * 100).toFixed(2)} centa`);
+    }
+  }
+  parts.push(`stop: ${result.stopReason || '?'}`);
+  return parts.join(' · ');
+}
+
+async function timedAsk(question, s, model) {
+  const t0 = performance.now();
+  const result = await askClaude(question, s, model);
+  return { ...result, model, claudeMs: performance.now() - t0 };
+}
+
 async function handleQuestion(question, sttMs) {
   const s = settings();
-  setStatus('Myślę…');
   $('talk').className = 'talk busy';
-  const t0 = performance.now();
-  const { answer, searches, usage, stopReason } = await askClaude(question, s);
-  const claudeMs = performance.now() - t0;
-  setStatus('Mówię…');
-  const t1 = performance.now();
-  await speak(answer, s);
-  const ttsMs = performance.now() - t1;
-  const parts = [];
-  if (sttMs != null) parts.push(`STT ${(sttMs / 1000).toFixed(1)} s`);
-  parts.push(`Claude ${(claudeMs / 1000).toFixed(1)} s`, `TTS ${(ttsMs / 1000).toFixed(1)} s`);
-  if (searches) parts.push(`wyszukiwania: ${searches}`);
-  if (usage) parts.push(`tokeny: ${usage.input_tokens}+${usage.output_tokens}`);
-  if (stopReason && stopReason !== 'end_turn') parts.push(`stop: ${stopReason}`);
-  addMessage('pc', answer, parts.join(' · '));
-  setStatus('Gotowe. Naciśnij, żeby zapytać ponownie.');
+  if (sttMs != null) setStatus(`Rozpoznano w ${(sttMs / 1000).toFixed(1)} s. Myślę…`);
+  else setStatus('Myślę…');
+
+  if (s.modelChoice !== 'compare') {
+    const result = await timedAsk(question, s, s.modelChoice);
+    setStatus('Mówię…');
+    const t1 = performance.now();
+    await speak(result.answer, s);
+    const ttsMs = performance.now() - t1;
+    addMessage('pc', result.answer, `${labelFor(s.modelChoice)} · ${describe(result, result.claudeMs)} · TTS ${(ttsMs / 1000).toFixed(1)} s`);
+    setStatus('Gotowe. Naciśnij, żeby zapytać ponownie.');
+    return;
+  }
+
+  // Compare mode: ask all models in parallel, show each answer as it arrives, play on demand.
+  const group = document.createElement('div');
+  group.className = 'log';
+  const cards = MODELS.map(m => {
+    const card = document.createElement('div');
+    card.className = 'msg pc';
+    card.textContent = `${m.label}: myślę…`;
+    group.appendChild(card);
+    return card;
+  });
+  $('log').prepend(group);
+
+  let done = 0;
+  await Promise.all(MODELS.map(async (m, i) => {
+    const card = cards[i];
+    try {
+      const result = await timedAsk(question, s, m.id);
+      card.textContent = '';
+      const title = document.createElement('strong');
+      title.textContent = m.label;
+      const text = document.createElement('div');
+      text.textContent = result.answer;
+      const meta = document.createElement('small');
+      meta.textContent = describe(result, result.claudeMs);
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.className = 'small ghost';
+      play.style.marginTop = '8px';
+      play.textContent = '▶ Odsłuchaj';
+      play.addEventListener('click', () => {
+        unlockAudio();
+        play.textContent = '… generuję głos';
+        const t1 = performance.now();
+        speak(result.answer, settings())
+          .then(() => { play.textContent = `▶ Odsłuchaj (TTS ${((performance.now() - t1) / 1000).toFixed(1)} s)`; })
+          .catch(e => { play.textContent = '▶ Odsłuchaj'; addMessage('err', e.message); });
+      });
+      card.append(title, text, meta, play);
+    } catch (e) {
+      card.className = 'msg err';
+      card.textContent = e.message || String(e);
+    } finally {
+      setStatus(`Odpowiedzi: ${++done} z ${MODELS.length}`);
+    }
+  }));
+  setStatus('Gotowe. Odsłuchaj odpowiedzi przyciskami albo zapytaj ponownie.');
 }
 
 function resetTalkButton() {
@@ -427,7 +527,7 @@ $('testVoice').addEventListener('click', () => {
     .catch(e => addMessage('err', e.message));
 });
 $('save').addEventListener('click', saveSettings);
-$('clear').addEventListener('click', () => { history.length = 0; $('log').innerHTML = ''; setStatus('Wyczyszczono rozmowę.'); });
+$('clear').addEventListener('click', () => { for (const k in histories) delete histories[k]; $('log').innerHTML = ''; setStatus('Wyczyszczono rozmowę.'); });
 
 loadSettings();
 if (settings().azureKey && settings().claudeKey) setStatus('Gotowy. Naciśnij przycisk i mów.');
