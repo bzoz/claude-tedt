@@ -43,7 +43,7 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
 <body>
 <main>
   <h1>Komputer</h1>
-  <p class="sub">Test toru: Azure STT → Claude z wyszukiwaniem → Azure TTS · wersja 6</p>
+  <p class="sub">Test toru: rozpoznawanie mowy → Claude z wyszukiwaniem → głos · wersja 7</p>
 
   <button id="talk" class="talk" type="button">Naciśnij<br>i mów</button>
   <div id="status" class="status">Uzupełnij klucze w ustawieniach poniżej.</div>
@@ -84,13 +84,13 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
 
     <label for="ttsProvider">Kto czyta odpowiedzi</label>
     <select id="ttsProvider">
-      <option value="azure">Azure</option>
-      <option value="eleven">ElevenLabs</option>
+      <option value="eleven" selected>ElevenLabs</option>
+      <option value="azure">Azure (zapasowy)</option>
     </select>
     <label for="sttProvider">Kto rozpoznaje mowę</label>
     <select id="sttProvider">
-      <option value="azure">Azure</option>
-      <option value="eleven">ElevenLabs Scribe v3 (lepszy w hałasie)</option>
+      <option value="eleven" selected>ElevenLabs Scribe v3 (lepszy w hałasie)</option>
+      <option value="azure">Azure (zapasowy)</option>
     </select>
     <div class="row"><button id="testVoice" class="small ghost" type="button">Odsłuchaj głos</button><button id="compareVoices" class="small ghost" type="button">Porównaj Azure i ElevenLabs</button></div>
     <label for="claudeKey">Klucz Claude API</label>
@@ -105,6 +105,7 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
     <label for="place">Lokalizacja (dla wyszukiwania)</label>
     <input id="place" value="Warszawa, Wola" autocomplete="off">
     <label class="check"><input id="useSearch" type="checkbox" checked> Wyszukiwanie w internecie</label>
+    <label class="check"><input id="spellNumbers" type="checkbox"> Claude pisze liczby słownie (gdy głos źle je odmienia)</label>
     <label class="check"><input id="remember" type="checkbox"> Zapamiętaj na tym urządzeniu</label>
     <div class="row"><button id="save" class="small" type="button">Zapisz</button><button id="clear" class="small ghost" type="button">Wyczyść rozmowę</button></div>
     <p class="note">Klucze zostają w tej przeglądarce i są wysyłane tylko do Azure i Anthropic. Bez zaznaczenia „Zapamiętaj” znikają po zamknięciu karty. Ustaw w Console limit wydatków dla tego klucza.</p>
@@ -131,11 +132,14 @@ const player = new Audio();
 let audioUnlocked = false;
 let recorder = null;
 
-const SYSTEM_PROMPT = place => `Jesteś domowym asystentem głosowym o nazwie Komputer. Odpowiadasz po polsku.
+const NUMBERS_AS_WORDS = '- liczby, godziny, ceny i adresy zapisuj słownie, poprawnie odmienione (np. „o dziewiętnastej trzydzieści”, „czterdzieści dziewięć złotych”),';
+const NUMBERS_AS_DIGITS = '- liczby, godziny i ceny zapisuj cyframi w zwykłym polskim zapisie (np. „o 19:30”, „49 zł”, „3 km”), bez skrótów, których nie da się przeczytać na głos,';
+
+const SYSTEM_PROMPT = (place, spellNumbers) => `Jesteś domowym asystentem głosowym o nazwie Komputer. Odpowiadasz po polsku.
 Twoja odpowiedź zostanie przeczytana na głos przez syntezator mowy, więc:
 - pisz krótko, zwykle dwa do czterech zdań,
 - bez markdownu, list, nagłówków, linków ani emoji,
-- liczby, godziny, ceny i adresy zapisuj słownie, poprawnie odmienione (np. „o dziewiętnastej trzydzieści”, „czterdzieści dziewięć złotych”),
+${spellNumbers ? NUMBERS_AS_WORDS : NUMBERS_AS_DIGITS}
 - nie przepraszaj i nie opisuj, że szukasz, po prostu podaj wynik.
 Użytkownik jest w lokalizacji: ${place}. Szukaj w internecie tylko wtedy, gdy odpowiedź zależy od aktualnych informacji.`;
 
@@ -143,6 +147,7 @@ function settings() {
   const s = {};
   for (const f of fields) s[f] = $(f).value.trim();
   s.useSearch = $('useSearch').checked;
+  s.spellNumbers = $('spellNumbers').checked;
   return s;
 }
 
@@ -158,6 +163,7 @@ function loadSettings() {
       el.value = saved[f];
     }
     $('useSearch').checked = saved.useSearch !== false;
+    $('spellNumbers').checked = !!saved.spellNumbers;
     $('remember').checked = true;
   } catch (e) { /* storage unavailable */ }
 }
@@ -294,7 +300,13 @@ function encodeWav(samples, rate) {
 
 /* ---------- speech to text ---------- */
 async function speechToText(wav, s) {
-  return s.sttProvider === 'eleven' ? elevenSpeechToText(wav, s) : azureSpeechToText(wav, s);
+  if (s.sttProvider !== 'eleven') return azureSpeechToText(wav, s);
+  try { return await elevenSpeechToText(wav, s); }
+  catch (e) {
+    if (!s.azureKey || /Nie usłyszałem/.test(e.message)) throw e;
+    addMessage('err', e.message + ' – używam Azure jako zapasowego.');
+    return azureSpeechToText(wav, s);
+  }
 }
 
 async function elevenSpeechToText(wav, s) {
@@ -334,7 +346,7 @@ async function askClaude(question, s, model) {
   const body = {
     model,
     max_tokens: 2048,
-    system: SYSTEM_PROMPT(s.place),
+    system: SYSTEM_PROMPT(s.place, s.spellNumbers),
     messages: history
   };
   if (s.useSearch) {
@@ -389,7 +401,13 @@ function escapeXml(text) {
 
 async function speak(text, s, provider = s.ttsProvider) {
   lastAnswer = text;
-  return provider === 'eleven' ? elevenSpeak(text, s) : azureSpeak(text, s);
+  if (provider !== 'eleven') return azureSpeak(text, s);
+  try { return await elevenSpeak(text, s); }
+  catch (e) {
+    if (!s.azureKey || provider !== s.ttsProvider) throw e;
+    addMessage('err', e.message + ' – czytam głosem Azure.');
+    return azureSpeak(text, s);
+  }
 }
 
 // Resolves as soon as audio starts, so timings measure time to first sound.
@@ -407,7 +425,8 @@ async function elevenSpeak(text, s) {
   const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(s.elevenVoice)}?output_format=mp3_44100_128`, {
     method: 'POST',
     headers: { 'xi-api-key': s.elevenKey, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, model_id: s.elevenModel })
+    // Let ElevenLabs turn digits ("19:30", "49 zł") into spoken words.
+    body: JSON.stringify({ text, model_id: s.elevenModel, apply_text_normalization: 'on' })
   });
   if (!res.ok) throw new Error(`ElevenLabs TTS: ${res.status} ${await res.text()}`);
   await playBlob(await res.blob());
