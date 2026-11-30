@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Komputer – test</title>
+<style>
+/* VOICE: calm bridge console, one big button
+   IDEA: a ship's comms panel you hold in your hand
+   PICTURE: the large round talk button with a status ring
+   COLOUR/TYPE: deep navy ground, warm amber accent, white text; system font
+   LAYOUT: one column, button first, transcript below, settings folded */
+:root{color-scheme:dark;--bg:#0b1020;--panel:#141b33;--ink:#eef1fb;--muted:#9aa3c0;--acc:#ffb547;--ok:#5fd39a;--err:#ff6b6b}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px 40px}
+main{max-width:560px;margin:0 auto}
+h1{font-size:26px;margin:4px 0 2px}
+.sub{color:var(--muted);margin:0 0 20px;font-size:14px}
+.talk{display:block;margin:10px auto 8px;width:180px;height:180px;border-radius:50%;border:6px solid #2a3560;background:radial-gradient(circle at 35% 30%,#2b3a70,#141b33);color:var(--ink);font-size:20px;font-weight:600;cursor:pointer;touch-action:manipulation;transition:border-color .2s,box-shadow .2s}
+.talk.rec{border-color:var(--err);box-shadow:0 0 0 10px rgba(255,107,107,.15)}
+.talk.busy{border-color:var(--acc);box-shadow:0 0 0 10px rgba(255,181,71,.15)}
+.status{text-align:center;color:var(--muted);min-height:24px;font-size:15px}
+.row{display:flex;gap:8px;margin:16px 0}
+input,select,textarea{width:100%;font:16px system-ui,sans-serif;padding:11px 12px;border-radius:10px;border:1px solid #2a3560;background:var(--panel);color:var(--ink)}
+button.small{flex:none;min-height:44px;padding:0 16px;border-radius:10px;border:0;background:var(--acc);color:#1b1300;font-weight:600;font-size:15px;cursor:pointer}
+button.ghost{background:#2a3560;color:var(--ink)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.log{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.msg{padding:10px 12px;border-radius:12px;background:var(--panel);white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.you{border-left:4px solid var(--acc)}
+.msg.pc{border-left:4px solid var(--ok)}
+.msg.err{border-left:4px solid var(--err);color:#ffd0d0}
+.msg small{display:block;color:var(--muted);font-size:13px;margin-top:4px}
+details{margin-top:24px;background:var(--panel);border-radius:12px;padding:4px 14px 14px}
+summary{cursor:pointer;padding:10px 0;font-weight:600}
+label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
+.check{display:flex;gap:8px;align-items:center;margin-top:12px;color:var(--ink)}
+.check input{width:auto}
+.note{font-size:13px;color:var(--muted);margin-top:12px}
+@media (prefers-reduced-motion:reduce){.talk{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Komputer</h1>
+  <p class="sub">Test toru: Azure STT → Claude z wyszukiwaniem → Azure TTS</p>
+
+  <button id="talk" class="talk" type="button">Naciśnij<br>i mów</button>
+  <div id="status" class="status">Uzupełnij klucze w ustawieniach poniżej.</div>
+
+  <form id="textForm" class="row">
+    <input id="textInput" placeholder="…albo wpisz pytanie" autocomplete="off">
+    <button class="small" type="submit">Wyślij</button>
+  </form>
+
+  <div id="log" class="log"></div>
+
+  <details id="settings">
+    <summary>Ustawienia</summary>
+    <label for="azureKey">Klucz Azure Speech (KEY 1)</label>
+    <input id="azureKey" type="password" autocomplete="off">
+    <label for="azureRegion">Region Azure</label>
+    <input id="azureRegion" value="westeurope" autocomplete="off">
+    <label for="voice">Głos</label>
+    <div class="row" style="margin:0">
+      <select id="voice"><option value="pl-PL-AgnieszkaNeural">pl-PL-AgnieszkaNeural</option></select>
+      <button id="loadVoices" class="small ghost" type="button">Pobierz listę</button>
+    </div>
+    <div class="row"><button id="testVoice" class="small ghost" type="button">Odsłuchaj głos</button></div>
+    <label for="claudeKey">Klucz Claude API</label>
+    <input id="claudeKey" type="password" autocomplete="off">
+    <label for="model">Model</label>
+    <input id="model" value="claude-haiku-5-5" autocomplete="off">
+    <label for="place">Lokalizacja (dla wyszukiwania)</label>
+    <input id="place" value="Warszawa, Wola" autocomplete="off">
+    <label class="check"><input id="useSearch" type="checkbox" checked> Wyszukiwanie w internecie</label>
+    <label class="check"><input id="remember" type="checkbox"> Zapamiętaj na tym urządzeniu</label>
+    <div class="row"><button id="save" class="small" type="button">Zapisz</button><button id="clear" class="small ghost" type="button">Wyczyść rozmowę</button></div>
+    <p class="note">Klucze zostają w tej przeglądarce i są wysyłane tylko do Azure i Anthropic. Bez zaznaczenia „Zapamiętaj” znikają po zamknięciu karty. Ustaw w Console limit wydatków dla tego klucza.</p>
+  </details>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const fields = ['azureKey', 'azureRegion', 'voice', 'claudeKey', 'model', 'place'];
+const storageKey = 'komputer-test-settings';
+const history = [];
+const player = new Audio();
+let audioUnlocked = false;
+let recorder = null;
+
+const SYSTEM_PROMPT = place => `Jesteś domowym asystentem głosowym o nazwie Komputer. Odpowiadasz po polsku.
+Twoja odpowiedź zostanie przeczytana na głos przez syntezator mowy, więc:
+- pisz krótko, zwykle dwa do czterech zdań,
+- bez markdownu, list, nagłówków, linków ani emoji,
+- liczby, godziny, ceny i adresy zapisuj słownie, poprawnie odmienione (np. „o dziewiętnastej trzydzieści”, „czterdzieści dziewięć złotych”),
+- nie przepraszaj i nie opisuj, że szukasz, po prostu podaj wynik.
+Użytkownik jest w lokalizacji: ${place}. Szukaj w internecie tylko wtedy, gdy odpowiedź zależy od aktualnych informacji.`;
+
+function settings() {
+  const s = {};
+  for (const f of fields) s[f] = $(f).value.trim();
+  s.useSearch = $('useSearch').checked;
+  return s;
+}
+
+function loadSettings() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey) || 'null');
+    if (!saved) return;
+    for (const f of fields) if (saved[f]) {
+      if (f === 'voice' && ![...$('voice').options].some(o => o.value === saved[f])) {
+        $('voice').add(new Option(saved[f], saved[f]));
+      }
+      $(f).value = saved[f];
+    }
+    $('useSearch').checked = saved.useSearch !== false;
+    $('remember').checked = true;
+  } catch (e) { /* storage unavailable */ }
+}
+
+function saveSettings() {
+  try {
+    if ($('remember').checked) localStorage.setItem(storageKey, JSON.stringify(settings()));
+    else localStorage.removeItem(storageKey);
+  } catch (e) { /* storage unavailable */ }
+  setStatus('Zapisano.');
+}
+
+function setStatus(text) { $('status').textContent = text; }
+
+function addMessage(kind, text, meta) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + kind;
+  div.textContent = text;
+  if (meta) {
+    const small = document.createElement('small');
+    small.textContent = meta;
+    div.appendChild(small);
+  }
+  $('log').prepend(div);
+}
+
+function unlockAudio() {
+  if (audioUnlocked) return;
+  // A short silent WAV played inside the tap handler lets later playback start on iOS.
+  player.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+  player.play().catch(() => {});
+  audioUnlocked = true;
+}
+
+function requireKeys(s) {
+  if (!s.azureKey || !s.claudeKey) {
+    $('settings').open = true;
+    throw new Error('Brakuje klucza Azure albo Claude.');
+  }
+}
+
+/* ---------- recording: mono PCM, resampled to 16 kHz WAV ---------- */
+async function startRecording() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const source = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const chunks = [];
+  node.onaudioprocess = e => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  source.connect(node);
+  node.connect(ctx.destination);
+  return {
+    async stop() {
+      node.disconnect(); source.disconnect();
+      stream.getTracks().forEach(t => t.stop());
+      const rate = ctx.sampleRate;
+      await ctx.close();
+      return encodeWav(resample(concat(chunks), rate, 16000), 16000);
+    }
+  };
+}
+
+function concat(chunks) {
+  const out = new Float32Array(chunks.reduce((n, c) => n + c.length, 0));
+  let offset = 0;
+  for (const c of chunks) { out.set(c, offset); offset += c.length; }
+  return out;
+}
+
+function resample(samples, fromRate, toRate) {
+  if (fromRate === toRate) return samples;
+  const ratio = fromRate / toRate;
+  const out = new Float32Array(Math.floor(samples.length / ratio));
+  for (let i = 0; i < out.length; i++) {
+    const start = Math.floor(i * ratio), end = Math.min(Math.floor((i + 1) * ratio), samples.length);
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += samples[j];
+    out[i] = sum / Math.max(1, end - start);
+  }
+  return out;
+}
+
+function encodeWav(samples, rate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeText = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+  writeText(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); writeText(8, 'WAVE');
+  writeText(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeText(36, 'data'); view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+/* ---------- Azure speech to text ---------- */
+async function speechToText(wav, s) {
+  const url = `https://${s.azureRegion}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=pl-PL&format=simple`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Ocp-Apim-Subscription-Key': s.azureKey, 'Content-Type': 'audio/wav; codecs=audio/pcm; samplerate=16000' },
+    body: wav
+  });
+  if (!res.ok) throw new Error(`Azure STT: ${res.status} ${await res.text()}`);
+  const data = await res.json();
+  if (data.RecognitionStatus !== 'Success' || !data.DisplayText) throw new Error('Nie usłyszałem nic wyraźnego.');
+  return data.DisplayText;
+}
+
+/* ---------- Claude ---------- */
+async function askClaude(question, s) {
+  history.push({ role: 'user', content: question });
+  const body = {
+    model: s.model,
+    max_tokens: 800,
+    system: SYSTEM_PROMPT(s.place),
+    messages: history
+  };
+  if (s.useSearch) {
+    body.tools = [{
+      type: 'web_search_20250305', name: 'web_search', max_uses: 2,
+      user_location: { type: 'approximate', city: 'Warsaw', country: 'PL', timezone: 'Europe/Warsaw' }
+    }];
+  }
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key': s.claudeKey,
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+      'anthropic-dangerous-direct-browser-access': 'true'
+    },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) { history.pop(); throw new Error(`Claude: ${res.status} ${await res.text()}`); }
+  const data = await res.json();
+  const answer = data.content.filter(b => b.type === 'text').map(b => b.text).join('').trim();
+  const searches = data.content.filter(b => b.type === 'server_tool_use').length;
+  history.push({ role: 'assistant', content: answer || '…' });
+  return { answer: answer || 'Nie mam odpowiedzi.', searches, usage: data.usage };
+}
+
+/* ---------- Azure text to speech ---------- */
+function escapeXml(text) {
+  return text.replace(/[<>&'"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
+}
+
+async function speak(text, s) {
+  const ssml = `<speak version="1.0" xml:lang="pl-PL"><voice name="${escapeXml(s.voice)}">${escapeXml(text)}</voice></speak>`;
+  const res = await fetch(`https://${s.azureRegion}.tts.speech.microsoft.com/cognitiveservices/v1`, {
+    method: 'POST',
+    headers: {
+      'Ocp-Apim-Subscription-Key': s.azureKey,
+      'Content-Type': 'application/ssml+xml',
+      'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3'
+    },
+    body: ssml
+  });
+  if (!res.ok) throw new Error(`Azure TTS: ${res.status} ${await res.text()}`);
+  const blob = await res.blob();
+  player.src = URL.createObjectURL(blob);
+  await player.play();
+}
+
+async function loadVoices() {
+  const s = settings();
+  if (!s.azureKey) throw new Error('Najpierw wpisz klucz Azure.');
+  const res = await fetch(`https://${s.azureRegion}.tts.speech.microsoft.com/cognitiveservices/voices/list`, {
+    headers: { 'Ocp-Apim-Subscription-Key': s.azureKey }
+  });
+  if (!res.ok) throw new Error(`Lista głosów: ${res.status}`);
+  const voices = (await res.json()).filter(v => v.Locale === 'pl-PL');
+  const current = $('voice').value;
+  $('voice').innerHTML = '';
+  for (const v of voices) $('voice').add(new Option(`${v.ShortName} (${v.Gender === 'Female' ? 'kobieta' : 'mężczyzna'})`, v.ShortName));
+  if (voices.some(v => v.ShortName === current)) $('voice').value = current;
+  setStatus(`Znaleziono ${voices.length} polskich głosów.`);
+}
+
+/* ---------- flow ---------- */
+async function handleQuestion(question, sttMs) {
+  const s = settings();
+  setStatus('Myślę…');
+  $('talk').className = 'talk busy';
+  const t0 = performance.now();
+  const { answer, searches, usage } = await askClaude(question, s);
+  const claudeMs = performance.now() - t0;
+  setStatus('Mówię…');
+  const t1 = performance.now();
+  await speak(answer, s);
+  const ttsMs = performance.now() - t1;
+  const parts = [];
+  if (sttMs != null) parts.push(`STT ${(sttMs / 1000).toFixed(1)} s`);
+  parts.push(`Claude ${(claudeMs / 1000).toFixed(1)} s`, `TTS ${(ttsMs / 1000).toFixed(1)} s`);
+  if (searches) parts.push(`wyszukiwania: ${searches}`);
+  if (usage) parts.push(`tokeny: ${usage.input_tokens}+${usage.output_tokens}`);
+  addMessage('pc', answer, parts.join(' · '));
+  setStatus('Gotowe. Naciśnij, żeby zapytać ponownie.');
+}
+
+async function onTalk() {
+  unlockAudio();
+  try {
+    const s = settings();
+    requireKeys(s);
+    if (!recorder) {
+      recorder = await startRecording();
+      $('talk').className = 'talk rec';
+      $('talk').innerHTML = 'Naciśnij,<br>gdy skończysz';
+      setStatus('Słucham…');
+      return;
+    }
+    const active = recorder; recorder = null;
+    $('talk').className = 'talk busy';
+    $('talk').innerHTML = 'Naciśnij<br>i mów';
+    setStatus('Rozpoznaję mowę…');
+    const wav = await active.stop();
+    const t0 = performance.now();
+    const question = await speechToText(wav, s);
+    const sttMs = performance.now() - t0;
+    addMessage('you', question);
+    await handleQuestion(question, sttMs);
+  } catch (e) {
+    recorder = null;
+    addMessage('err', e.message || String(e));
+    setStatus('Coś poszło nie tak – szczegóły poniżej.');
+  } finally {
+    if (!recorder) { $('talk').className = 'talk'; $('talk').innerHTML = 'Naciśnij<br>i mów'; }
+  }
+}
+
+$('talk').addEventListener('click', onTalk);
+
+$('textForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  unlockAudio();
+  const question = $('textInput').value.trim();
+  if (!question) return;
+  $('textInput').value = '';
+  try {
+    requireKeys(settings());
+    addMessage('you', question);
+    await handleQuestion(question, null);
+  } catch (err) {
+    addMessage('err', err.message || String(err));
+    setStatus('Coś poszło nie tak – szczegóły poniżej.');
+  } finally { $('talk').className = 'talk'; }
+});
+
+$('loadVoices').addEventListener('click', () => loadVoices().catch(e => addMessage('err', e.message)));
+$('testVoice').addEventListener('click', () => {
+  unlockAudio();
+  speak('Komputer gotowy. Znalazłem trzy restauracje na dzisiejszy wieczór, najbliższa jest pięćset metrów stąd.', settings())
+    .catch(e => addMessage('err', e.message));
+});
+$('save').addEventListener('click', saveSettings);
+$('clear').addEventListener('click', () => { history.length = 0; $('log').innerHTML = ''; setStatus('Wyczyszczono rozmowę.'); });
+
+loadSettings();
+if (settings().azureKey && settings().claudeKey) setStatus('Gotowy. Naciśnij przycisk i mów.');
+}
+</script>
+</body>
+</html>
