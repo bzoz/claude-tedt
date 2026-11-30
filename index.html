@@ -232,7 +232,7 @@ async function askClaude(question, s) {
   history.push({ role: 'user', content: question });
   const body = {
     model: s.model,
-    max_tokens: 800,
+    max_tokens: 2048,
     system: SYSTEM_PROMPT(s.place),
     messages: history
   };
@@ -254,10 +254,18 @@ async function askClaude(question, s) {
   });
   if (!res.ok) { history.pop(); throw new Error(`Claude: ${res.status} ${await res.text()}`); }
   const data = await res.json();
-  const answer = data.content.filter(b => b.type === 'text').map(b => b.text).join('').trim();
+  // Only the text after the last search result is the answer; earlier text is preamble.
+  let lastToolIndex = -1;
+  data.content.forEach((b, i) => { if (b.type === 'web_search_tool_result') lastToolIndex = i; });
+  let answer = data.content.slice(lastToolIndex + 1).filter(b => b.type === 'text').map(b => b.text).join('').trim();
+  if (data.stop_reason === 'max_tokens') {
+    // Never read a sentence cut in half: drop the unfinished tail.
+    const lastEnd = Math.max(answer.lastIndexOf('.'), answer.lastIndexOf('!'), answer.lastIndexOf('?'));
+    if (lastEnd > 0) answer = answer.slice(0, lastEnd + 1);
+  }
   const searches = data.content.filter(b => b.type === 'server_tool_use').length;
   history.push({ role: 'assistant', content: answer || '…' });
-  return { answer: answer || 'Nie mam odpowiedzi.', searches, usage: data.usage };
+  return { answer: answer || 'Nie mam odpowiedzi.', searches, usage: data.usage, stopReason: data.stop_reason };
 }
 
 /* ---------- Azure text to speech ---------- */
@@ -303,7 +311,7 @@ async function handleQuestion(question, sttMs) {
   setStatus('Myślę…');
   $('talk').className = 'talk busy';
   const t0 = performance.now();
-  const { answer, searches, usage } = await askClaude(question, s);
+  const { answer, searches, usage, stopReason } = await askClaude(question, s);
   const claudeMs = performance.now() - t0;
   setStatus('Mówię…');
   const t1 = performance.now();
@@ -314,6 +322,7 @@ async function handleQuestion(question, sttMs) {
   parts.push(`Claude ${(claudeMs / 1000).toFixed(1)} s`, `TTS ${(ttsMs / 1000).toFixed(1)} s`);
   if (searches) parts.push(`wyszukiwania: ${searches}`);
   if (usage) parts.push(`tokeny: ${usage.input_tokens}+${usage.output_tokens}`);
+  if (stopReason && stopReason !== 'end_turn') parts.push(`stop: ${stopReason}`);
   addMessage('pc', answer, parts.join(' · '));
   setStatus('Gotowe. Naciśnij, żeby zapytać ponownie.');
 }
