@@ -43,7 +43,7 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
 <body>
 <main>
   <h1>Komputer</h1>
-  <p class="sub">Test toru: Azure STT → Claude z wyszukiwaniem → Azure TTS · wersja 5</p>
+  <p class="sub">Test toru: Azure STT → Claude z wyszukiwaniem → Azure TTS · wersja 6</p>
 
   <button id="talk" class="talk" type="button">Naciśnij<br>i mów</button>
   <div id="status" class="status">Uzupełnij klucze w ustawieniach poniżej.</div>
@@ -61,12 +61,38 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
     <input id="azureKey" type="password" autocomplete="off">
     <label for="azureRegion">Region Azure</label>
     <input id="azureRegion" value="westeurope" autocomplete="off">
-    <label for="voice">Głos</label>
+    <label for="voice">Głos Azure</label>
     <div class="row" style="margin:0">
       <select id="voice"><option value="pl-PL-AgnieszkaNeural">pl-PL-AgnieszkaNeural</option></select>
       <button id="loadVoices" class="small ghost" type="button">Pobierz listę</button>
     </div>
-    <div class="row"><button id="testVoice" class="small ghost" type="button">Odsłuchaj głos</button></div>
+
+    <label for="elevenKey">Klucz ElevenLabs</label>
+    <input id="elevenKey" type="password" autocomplete="off">
+    <label for="elevenVoice">Głos ElevenLabs</label>
+    <div class="row" style="margin:0">
+      <select id="elevenVoice"><option value="">— pobierz listę —</option></select>
+      <button id="loadElevenVoices" class="small ghost" type="button">Pobierz listę</button>
+    </div>
+    <label for="elevenModel">Model głosu ElevenLabs</label>
+    <select id="elevenModel">
+      <option value="eleven_v4_turbo">Eleven v4 Turbo (szybki)</option>
+      <option value="eleven_v4">Eleven v4 (najlepsza jakość)</option>
+      <option value="eleven_flash_v2_5">Flash v2.5 (najtańszy)</option>
+      <option value="eleven_multilingual_v2">Multilingual v2</option>
+    </select>
+
+    <label for="ttsProvider">Kto czyta odpowiedzi</label>
+    <select id="ttsProvider">
+      <option value="azure">Azure</option>
+      <option value="eleven">ElevenLabs</option>
+    </select>
+    <label for="sttProvider">Kto rozpoznaje mowę</label>
+    <select id="sttProvider">
+      <option value="azure">Azure</option>
+      <option value="eleven">ElevenLabs Scribe v3 (lepszy w hałasie)</option>
+    </select>
+    <div class="row"><button id="testVoice" class="small ghost" type="button">Odsłuchaj głos</button><button id="compareVoices" class="small ghost" type="button">Porównaj Azure i ElevenLabs</button></div>
     <label for="claudeKey">Klucz Claude API</label>
     <input id="claudeKey" type="password" autocomplete="off">
     <label for="modelChoice">Model</label>
@@ -88,7 +114,10 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
 <script>
 {
 const $ = id => document.getElementById(id);
-const fields = ['azureKey', 'azureRegion', 'voice', 'claudeKey', 'modelChoice', 'place'];
+const fields = ['azureKey', 'azureRegion', 'voice', 'claudeKey', 'modelChoice', 'place',
+  'elevenKey', 'elevenVoice', 'elevenModel', 'ttsProvider', 'sttProvider'];
+const VOICE_SAMPLE = 'Komputer gotowy. Znalazłem trzy restauracje na dzisiejszy wieczór, najbliższa jest pięćset metrów stąd i ma wolny stolik o dziewiętnastej trzydzieści.';
+let lastAnswer = '';
 const storageKey = 'komputer-test-settings';
 const MODELS = [
   { id: 'claude-haiku-5-5', label: 'Haiku' },
@@ -122,10 +151,11 @@ function loadSettings() {
     const saved = JSON.parse(localStorage.getItem(storageKey) || 'null');
     if (!saved) return;
     for (const f of fields) if (saved[f]) {
-      if (f === 'voice' && ![...$('voice').options].some(o => o.value === saved[f])) {
-        $('voice').add(new Option(saved[f], saved[f]));
+      const el = $(f);
+      if (el.tagName === 'SELECT' && ![...el.options].some(o => o.value === saved[f])) {
+        el.add(new Option(saved[f], saved[f]));
       }
-      $(f).value = saved[f];
+      el.value = saved[f];
     }
     $('useSearch').checked = saved.useSearch !== false;
     $('remember').checked = true;
@@ -164,9 +194,16 @@ function unlockAudio() {
 }
 
 function requireKeys(s) {
-  if (!s.azureKey || !s.claudeKey) {
+  const needsAzure = s.ttsProvider === 'azure' || s.sttProvider === 'azure';
+  const needsEleven = s.ttsProvider === 'eleven' || s.sttProvider === 'eleven';
+  const missing = [];
+  if (!s.claudeKey) missing.push('Claude');
+  if (needsAzure && !s.azureKey) missing.push('Azure');
+  if (needsEleven && !s.elevenKey) missing.push('ElevenLabs');
+  if (s.ttsProvider === 'eleven' && !s.elevenVoice) missing.push('głos ElevenLabs (kliknij „Pobierz listę”)');
+  if (missing.length) {
     $('settings').open = true;
-    throw new Error('Brakuje klucza Azure albo Claude.');
+    throw new Error('Brakuje: ' + missing.join(', ') + '.');
   }
 }
 
@@ -178,7 +215,7 @@ const MAX_RECORDING_MS = 20000;
 const CALIBRATION_MS = 400;
 
 async function startRecording(onAutoStop) {
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const source = ctx.createMediaStreamSource(stream);
   const node = ctx.createScriptProcessor(2048, 1, 1);
@@ -255,8 +292,29 @@ function encodeWav(samples, rate) {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-/* ---------- Azure speech to text ---------- */
+/* ---------- speech to text ---------- */
 async function speechToText(wav, s) {
+  return s.sttProvider === 'eleven' ? elevenSpeechToText(wav, s) : azureSpeechToText(wav, s);
+}
+
+async function elevenSpeechToText(wav, s) {
+  const form = new FormData();
+  form.append('model_id', 'scribe_v3');
+  form.append('language_code', 'pl');
+  form.append('tag_audio_events', 'false');
+  form.append('file', wav, 'speech.wav');
+  const res = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
+    method: 'POST',
+    headers: { 'xi-api-key': s.elevenKey },
+    body: form
+  });
+  if (!res.ok) throw new Error(`ElevenLabs STT: ${res.status} ${await res.text()}`);
+  const text = ((await res.json()).text || '').trim();
+  if (!text) throw new Error('Nie usłyszałem nic wyraźnego.');
+  return text;
+}
+
+async function azureSpeechToText(wav, s) {
   const url = `https://${s.azureRegion}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=pl-PL&format=simple`;
   const res = await fetch(url, {
     method: 'POST',
@@ -329,7 +387,49 @@ function escapeXml(text) {
   return text.replace(/[<>&'"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
 }
 
-async function speak(text, s) {
+async function speak(text, s, provider = s.ttsProvider) {
+  lastAnswer = text;
+  return provider === 'eleven' ? elevenSpeak(text, s) : azureSpeak(text, s);
+}
+
+// Resolves as soon as audio starts, so timings measure time to first sound.
+async function playBlob(blob) {
+  player.src = URL.createObjectURL(blob);
+  await player.play();
+}
+
+function waitForPlaybackEnd() {
+  if (player.paused || player.ended) return Promise.resolve();
+  return new Promise(resolve => { player.onended = resolve; player.onerror = resolve; });
+}
+
+async function elevenSpeak(text, s) {
+  const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(s.elevenVoice)}?output_format=mp3_44100_128`, {
+    method: 'POST',
+    headers: { 'xi-api-key': s.elevenKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, model_id: s.elevenModel })
+  });
+  if (!res.ok) throw new Error(`ElevenLabs TTS: ${res.status} ${await res.text()}`);
+  await playBlob(await res.blob());
+}
+
+async function loadElevenVoices() {
+  const s = settings();
+  if (!s.elevenKey) throw new Error('Najpierw wpisz klucz ElevenLabs.');
+  const res = await fetch('https://api.elevenlabs.io/v1/voices', { headers: { 'xi-api-key': s.elevenKey } });
+  if (!res.ok) throw new Error(`Lista głosów ElevenLabs: ${res.status} ${await res.text()}`);
+  const voices = (await res.json()).voices || [];
+  const current = $('elevenVoice').value;
+  $('elevenVoice').innerHTML = '';
+  for (const v of voices) {
+    const lang = (v.labels && (v.labels.language || v.labels.accent)) || '';
+    $('elevenVoice').add(new Option(lang ? `${v.name} (${lang})` : v.name, v.voice_id));
+  }
+  if (voices.some(v => v.voice_id === current)) $('elevenVoice').value = current;
+  setStatus(`Znaleziono ${voices.length} głosów ElevenLabs.`);
+}
+
+async function azureSpeak(text, s) {
   const ssml = `<speak version="1.0" xml:lang="pl-PL"><voice name="${escapeXml(s.voice)}">${escapeXml(text)}</voice></speak>`;
   const res = await fetch(`https://${s.azureRegion}.tts.speech.microsoft.com/cognitiveservices/v1`, {
     method: 'POST',
@@ -341,9 +441,7 @@ async function speak(text, s) {
     body: ssml
   });
   if (!res.ok) throw new Error(`Azure TTS: ${res.status} ${await res.text()}`);
-  const blob = await res.blob();
-  player.src = URL.createObjectURL(blob);
-  await player.play();
+  await playBlob(await res.blob());
 }
 
 async function loadVoices() {
@@ -521,10 +619,25 @@ $('textForm').addEventListener('submit', async e => {
 });
 
 $('loadVoices').addEventListener('click', () => loadVoices().catch(e => addMessage('err', e.message)));
+$('loadElevenVoices').addEventListener('click', () => loadElevenVoices().catch(e => addMessage('err', e.message)));
 $('testVoice').addEventListener('click', () => {
   unlockAudio();
-  speak('Komputer gotowy. Znalazłem trzy restauracje na dzisiejszy wieczór, najbliższa jest pięćset metrów stąd.', settings())
-    .catch(e => addMessage('err', e.message));
+  speak(VOICE_SAMPLE, settings()).catch(e => addMessage('err', e.message));
+});
+$('compareVoices').addEventListener('click', async () => {
+  unlockAudio();
+  const s = settings();
+  const text = lastAnswer || VOICE_SAMPLE;
+  try {
+    for (const [provider, name] of [['azure', 'Azure'], ['eleven', 'ElevenLabs']]) {
+      setStatus(`Czyta: ${name}…`);
+      const t0 = performance.now();
+      await speak(text, s, provider);
+      addMessage('pc', `${name} czyta ostatnią odpowiedź.`, `pierwszy dźwięk po ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+      await waitForPlaybackEnd();
+    }
+    setStatus('Porównanie zakończone.');
+  } catch (e) { addMessage('err', e.message); }
 });
 $('save').addEventListener('click', saveSettings);
 $('clear').addEventListener('click', () => { for (const k in histories) delete histories[k]; $('log').innerHTML = ''; setStatus('Wyczyszczono rozmowę.'); });
