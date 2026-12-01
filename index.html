@@ -43,7 +43,7 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
 <body>
 <main>
   <h1>Komputer</h1>
-  <p class="sub">Test toru: rozpoznawanie mowy → Claude z wyszukiwaniem → głos · wersja 8</p>
+  <p class="sub">Test toru: rozpoznawanie mowy → Claude z wyszukiwaniem → głos · wersja 9</p>
 
   <button id="talk" class="talk" type="button">Naciśnij<br>i mów</button>
   <div id="status" class="status">Uzupełnij klucze w ustawieniach poniżej.</div>
@@ -108,6 +108,8 @@ label{display:block;font-size:14px;color:var(--muted);margin:12px 0 4px}
     <label class="check"><input id="spellNumbers" type="checkbox"> Claude pisze liczby słownie (gdy głos źle je odmienia)</label>
     <label class="check"><input id="remember" type="checkbox"> Zapamiętaj na tym urządzeniu</label>
     <div class="row"><button id="save" class="small" type="button">Zapisz</button><button id="clear" class="small ghost" type="button">Wyczyść rozmowę</button></div>
+    <div class="row"><button id="exportSettings" class="small ghost" type="button">Kopiuj ustawienia do Pi</button></div>
+    <textarea id="exportBox" rows="4" readonly hidden></textarea>
     <p class="note">Klucze zostają w tej przeglądarce i są wysyłane tylko do Azure i Anthropic. Bez zaznaczenia „Zapamiętaj” znikają po zamknięciu karty. Ustaw w Console limit wydatków dla tego klucza.</p>
   </details>
 </main>
@@ -676,6 +678,22 @@ $('compareVoices').addEventListener('click', async () => {
   } catch (e) { addMessage('err', e.message); }
 });
 $('save').addEventListener('click', saveSettings);
+$('exportSettings').addEventListener('click', async () => {
+  const s = settings();
+  const payload = JSON.stringify({ komputerSettings: 1, ...s });
+  const box = $('exportBox');
+  try {
+    await navigator.clipboard.writeText(payload);
+    box.hidden = true;
+    setStatus('Skopiowano ustawienia z kluczami. Wklej je w panelu /admin na Pi, potem wyczyść historię schowka.');
+  } catch (e) {
+    // Clipboard blocked: show the text so it can be copied by hand.
+    box.value = payload;
+    box.hidden = false;
+    box.select();
+    setStatus('Nie mogę użyć schowka. Zaznacz tekst w polu poniżej i skopiuj go ręcznie.');
+  }
+});
 $('clear').addEventListener('click', () => { for (const k in histories) delete histories[k]; $('log').innerHTML = ''; setStatus('Wyczyszczono rozmowę.'); });
 
 loadSettings();
